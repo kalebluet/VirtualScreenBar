@@ -1,8 +1,8 @@
 # VirtualScreenBar
 
-macOS 虚拟显示器菜单栏工具 · 0.2.1 预览版。
+macOS 虚拟显示器菜单栏工具 · 0.2.2 预览版。
 
-[下载 DMG 安装包（Releases）](https://github.com/kalebluet/VirtualScreenBar/releases)
+[下载 DMG 安装包（v0.2.2）](https://github.com/kalebluet/VirtualScreenBar/releases/tag/v0.2.2)
 
 将 App 拖入 Applications。使用顺序：开启虚拟屏 → 系统设置设为主显示器 → 远程连接确认 → 人在电脑前测试 15 秒关屏与 Control+Option+Command+R 恢复 → 持续模式。
 
