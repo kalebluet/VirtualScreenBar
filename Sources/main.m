@@ -55,6 +55,9 @@ static OSStatus restoreKey(EventHandlerCallRef next, EventRef event, void *conte
  InstallApplicationEventHandler(restoreKey,1,&type,(__bridge void *)self,NULL);
  EventHotKeyRef ref=NULL;
  if(RegisterEventHotKey(kVK_ANSI_R,cmdKey|optionKey|controlKey,key,GetApplicationEventTarget(),0,&ref)==noErr)self.hotkey=ref;
+ NSNotificationCenter *ws=[NSWorkspace sharedWorkspace].notificationCenter;
+ [ws addObserver:self selector:@selector(sessionWillLeave:) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+ [ws addObserver:self selector:@selector(sessionWillLeave:) name:NSWorkspaceWillPowerOffNotification object:nil];
  self.item.button.title=@"▣"; [self menu];
  if(![[NSUserDefaults standardUserDefaults] boolForKey:@"welcomeShown"]){[self welcome];[[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"welcomeShown"];}
 
@@ -68,8 +71,8 @@ static OSStatus restoreKey(EventHandlerCallRef next, EventRef event, void *conte
  self.item.button.toolTip=[state stringByAppendingString:@" · 恢复快捷键 ⌃⌥⌘R"];
  self.item.button.accessibilityLabel=state;
  NSMenu *m=[NSMenu new];
- NSArray *titles=@[self.display?@"关闭虚拟屏":@"开启虚拟屏 · 2560×1440",self.assertion?@"关闭防休眠":@"开启防休眠",@"进入远程模式 · 持续关闭物理屏",@"恢复物理屏 · ⌃⌥⌘R",@"关闭物理屏 · 15 秒自动恢复测试",@"使用指南",@"关于 VirtualScreenBar",@"退出"];
- NSArray *actions=@[NSStringFromSelector(@selector(toggle)),NSStringFromSelector(@selector(awake)),NSStringFromSelector(@selector(persistent)),NSStringFromSelector(@selector(restore)),NSStringFromSelector(@selector(remote)),NSStringFromSelector(@selector(welcome)),NSStringFromSelector(@selector(about)),NSStringFromSelector(@selector(quit))];
+ NSArray *titles=@[self.display?@"关闭虚拟屏":@"开启虚拟屏 · 2560×1440",self.assertion?@"关闭防休眠":@"开启防休眠",@"进入远程模式 · 持续关闭物理屏",@"恢复物理屏并关闭虚拟屏",@"仅恢复物理屏 · ⌃⌥⌘R",@"关闭物理屏 · 15 秒自动恢复测试",@"使用指南",@"关于 VirtualScreenBar",@"退出"];
+ NSArray *actions=@[NSStringFromSelector(@selector(toggle)),NSStringFromSelector(@selector(awake)),NSStringFromSelector(@selector(persistent)),NSStringFromSelector(@selector(restoreAndClose)),NSStringFromSelector(@selector(restore)),NSStringFromSelector(@selector(remote)),NSStringFromSelector(@selector(welcome)),NSStringFromSelector(@selector(about)),NSStringFromSelector(@selector(quit))];
  for(NSUInteger i=0;i<titles.count;i++){NSMenuItem *v=[[NSMenuItem alloc]initWithTitle:titles[i] action:NSSelectorFromString(actions[i]) keyEquivalent:@""];v.target=self;[m addItem:v];}NSMenuItem *timing=[[NSMenuItem alloc] initWithTitle:self.lastTiming?:@"恢复耗时：暂无记录" action:@selector(showTiming) keyEquivalent:@""];timing.target=self;[m insertItem:timing atIndex:m.numberOfItems-1];self.item.menu=m;
 }
 - (void)alert:(NSString *)s {NSAlert *a=[NSAlert new];a.messageText=s;[a runModal];}
@@ -91,7 +94,7 @@ static OSStatus restoreKey(EventHandlerCallRef next, EventRef event, void *conte
  if(!fn)return kCGErrorNotImplemented;
  CGDisplayConfigRef c=NULL;CGError e=CGBeginDisplayConfiguration(&c);if(e)return e;
  for(NSNumber *n in self.disabled){e=fn(c,n.unsignedIntValue,enabled);if(e){CGCancelDisplayConfiguration(c);return e;}}
- if(enabled && self.previousMain && CGDisplayIsOnline(self.previousMain)) CGConfigureDisplayOrigin(c,self.previousMain,0,0);
+ if(enabled && self.previousMain) CGConfigureDisplayOrigin(c,self.previousMain,0,0);
  return CGCompleteDisplayConfiguration(c,kCGConfigureForSession);
 }
 - (void)persistent {
@@ -139,6 +142,19 @@ static OSStatus restoreKey(EventHandlerCallRef next, EventRef event, void *conte
 }
 - (void)showTiming {[self alert:[NSString stringWithFormat:@"%@\n日志：%@\n系统上线不代表面板已经亮起。",self.lastTiming?:@"暂无记录",[self timingPath]]];}
 - (void)hotkeyRestore {[self logTiming:@"收到恢复快捷键"];[self restore];}
+- (void)restoreAndClose {
+ if(self.disabled.count)[self restore];
+ if(self.disabled.count)return;
+ if(self.display){self.display=nil;[self logTiming:@"已恢复物理屏并关闭虚拟屏"];}
+ [self menu];
+}
+- (void)sessionWillLeave:(NSNotification *)n {
+ if(!self.disabled.count && !self.display)return;
+ [self logTiming:[NSString stringWithFormat:@"收到会话切出通知(%@)，自动清理显示配置",n.name]];
+ if(self.disabled.count)[self restore];
+ if(!self.disabled.count && self.display){self.display=nil;[self logTiming:@"会话切出前已自动关闭虚拟屏"];}
+ [self menu];
+}
 - (void)restore {
  if(!self.disabled.count)return;
  if(!self.restoreStarted){self.restoreStarted=NSProcessInfo.processInfo.systemUptime;self.restoreAttempts=0;[self logTiming:@"开始恢复物理屏"];}
@@ -156,13 +172,13 @@ static OSStatus restoreKey(EventHandlerCallRef next, EventRef event, void *conte
  self.guard=nil;self.guardPipe=nil;[self.disabled removeAllObjects];[self menu];
 }
 - (void)observeRestored:(NSArray<NSNumber *> *)ids start:(NSTimeInterval)start attempts:(NSUInteger)attempts {
- BOOL online=YES;for(NSNumber *n in ids)if(!CGDisplayIsOnline(n.unsignedIntValue)||!CGDisplayIsActive(n.unsignedIntValue))online=NO;
+ BOOL online=YES;for(NSNumber *n in ids){CGDirectDisplayID did=n.unsignedIntValue;if(!CGDisplayIsOnline(did)||(!CGDisplayIsActive(did)&&CGDisplayMirrorsDisplay(did)==kCGNullDirectDisplay))online=NO;}
  if(online){double ms=(NSProcessInfo.processInfo.systemUptime-start)*1000;self.lastTiming=[NSString stringWithFormat:@"物理屏系统上线：%.0f ms",ms];[self logTiming:self.lastTiming];[self menu];return;}
  if(attempts>=100){[self logTiming:@"10 秒内未检测到所有物理屏上线"];self.lastTiming=@"恢复接口成功，上线检测超时";[self menu];return;}
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC),dispatch_get_main_queue(),^{[self observeRestored:ids start:start attempts:attempts+1];});
 }
-- (void)welcome {[self alert:@"欢迎使用 VirtualScreenBar\n\n1. 开启虚拟屏。\n2. 系统设置 → 显示器，将 VirtualScreenBar 设为主显示器。\n3. 从 RustDesk / Jump Desktop 连接，确认能操作虚拟桌面。\n4. 人在电脑前，先做 15 秒关闭测试，并试按 ⌃⌥⌘R 恢复。\n5. 测试通过后，再进入持续远程模式。\n\n关＝虚拟屏关闭；开＝虚拟屏开启；远程＝物理屏已关闭。退出前会尝试恢复物理屏。\n\n这是预览版，使用 macOS 私有显示接口；其他机型尚未验证。若不能恢复，重新插接显示器或重新登录。手动按电源键关闭的显示器需要手动开启。"];}
-- (void)about {[self alert:@"VirtualScreenBar 0.2.0 · 预览版\n虚拟桌面与远程显示控制\n\n本地处理，不上传屏幕内容；恢复诊断保存在 ~/Library/Logs/VirtualScreenBar/restore.log。\n本包为本地临时签名，未经过 Apple 公证。已验证环境：M1 Max、macOS 27.3.1、PF 272W240。其他环境需先测试。"];} 
+- (void)welcome {[self alert:@"欢迎使用 VirtualScreenBar\n\n1. 开启虚拟屏。\n2. 系统设置 → 显示器，将 VirtualScreenBar 设为主显示器。\n3. 从 RustDesk / Jump Desktop 连接，确认能操作虚拟桌面。\n4. 人在电脑前，先做 15 秒关闭测试，并试按 ⌃⌥⌘R 恢复。\n5. 测试通过后，再进入持续远程模式。\n\n关＝虚拟屏关闭；开＝虚拟屏开启；远程＝物理屏已关闭。切换用户或退出前会自动尝试恢复物理屏并关闭虚拟屏。\n\n这是预览版，使用 macOS 私有显示接口；其他机型尚未验证。若不能恢复，重新插接显示器或重新登录。手动按电源键关闭的显示器需要手动开启。"];}
+- (void)about {[self alert:@"VirtualScreenBar 0.2.1 · 预览版\n虚拟桌面与远程显示控制\n\n本地处理，不上传屏幕内容；恢复诊断保存在 ~/Library/Logs/VirtualScreenBar/restore.log。\n本包为本地临时签名，未经过 Apple 公证。已验证环境：M1 Max、macOS 27.3.1、PF 272W240。其他环境需先测试。"];} 
 - (void)help {[self alert:@"开启虚拟屏，并在系统设置中设为主显示器。关闭物理屏测试会自动开启防休眠，15 秒后恢复。\n\n人在电脑前可按 Control＋Option＋Command＋R，或在菜单点恢复物理屏。若用显示器电源键关屏，仍需手动开机。\n\n持续模式无自动恢复倒计时；独立恢复进程在主进程退出或心跳中断约 6 秒后尝试恢复；物理屏恢复成功前不会关闭虚拟屏或退出。接口异常或进程崩溃时仍可能需要重新插接显示器或重新登录。"];}
 - (void)quit {[self restore];if(self.disabled.count){[self alert:@"物理屏尚未恢复，暂不退出，请重试恢复或重新连接显示器"];return;}self.display=nil;if(self.assertion)IOPMAssertionRelease(self.assertion);[NSApp terminate:nil];}
 @end
