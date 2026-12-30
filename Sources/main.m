@@ -40,8 +40,11 @@ static int watchdog(NSArray<NSString *> *ids) {
 @property NSTimeInterval restoreStarted;
 @property NSUInteger restoreAttempts;
 @property NSString *lastTiming;
+@property NSPanel *reminder;
+@property BOOL suppressReminder;
 - (void)hotkeyRestore;
 - (void)restore;
+- (void)closeReminder;
 @end
 static OSStatus restoreKey(EventHandlerCallRef next, EventRef event, void *context) { [(App *)(__bridge id)context hotkeyRestore]; return noErr; }
 @interface App ()
@@ -77,7 +80,7 @@ static OSStatus restoreKey(EventHandlerCallRef next, EventRef event, void *conte
 }
 - (void)alert:(NSString *)s {NSAlert *a=[NSAlert new];a.messageText=s;[a runModal];}
 - (void)toggle {
- if(self.display){if(self.disabled.count){[self restore];if(self.disabled.count)return;}self.display=nil;[self menu];return;}
+ if(self.display){if(self.disabled.count){self.suppressReminder=YES;[self restore];self.suppressReminder=NO;if(self.disabled.count)return;}[self closeReminder];self.display=nil;[self menu];return;}
  @try {
  Class dc=NSClassFromString(@"CGVirtualDisplayDescriptor"),vc=NSClassFromString(@"CGVirtualDisplay"),sc=NSClassFromString(@"CGVirtualDisplaySettings"),mc=NSClassFromString(@"CGVirtualDisplayMode");
  if(!dc||!vc||!sc||!mc){[self alert:@"当前系统不提供虚拟显示器接口"];return;}
@@ -140,17 +143,54 @@ static OSStatus restoreKey(EventHandlerCallRef next, EventRef event, void *conte
  NSFileHandle *f=[NSFileHandle fileHandleForWritingAtPath:path];[f seekToEndOfFile];[f writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];[f closeFile];
 }
 - (void)showTiming {[self alert:[NSString stringWithFormat:@"%@\n日志：%@\n系统上线不代表面板已经亮起。",self.lastTiming?:@"暂无记录",[self timingPath]]];}
+- (void)closeReminder {if(self.reminder){[self.reminder close];self.reminder=nil;}}
+- (void)confirmCloseVirtual {[self closeReminder];[self restoreAndClose];}
+- (void)showReminderForDisplays:(NSArray<NSNumber *> *)ids {
+ if(!self.display || self.disabled.count || self.suppressReminder)return;
+ @try {
+ [self closeReminder];
+ NSScreen *target=nil;
+ for(NSScreen *s in NSScreen.screens){NSNumber *num=s.deviceDescription[@"NSScreenNumber"];if(num && [ids containsObject:num]){target=s;break;}}
+ if(!target)target=NSScreen.mainScreen?:NSScreen.screens.firstObject;
+ NSRect f=target?target.visibleFrame:NSMakeRect(0,0,1440,900);
+ CGFloat w=460,h=178;
+ NSRect rect=NSMakeRect(NSMidX(f)-w/2,NSMidY(f)-h/2,w,h);
+ NSPanel *p=[[NSPanel alloc]initWithContentRect:rect styleMask:(NSWindowStyleMaskTitled|NSWindowStyleMaskClosable) backing:NSBackingStoreBuffered defer:NO];
+ p.title=@"VirtualScreenBar · 切用户提醒";
+ p.level=NSStatusWindowLevel;
+ p.hidesOnDeactivate=NO;
+ p.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
+ p.releasedWhenClosed=NO;
+ NSView *cv=p.contentView;
+ NSTextField *t=[NSTextField labelWithString:@"⚠️ 物理屏已恢复，但虚拟屏仍在运行"];
+ t.font=[NSFont boldSystemFontOfSize:16];t.frame=NSMakeRect(24,124,w-48,26);[cv addSubview:t];
+ NSTextField *d=[NSTextField wrappingLabelWithString:@"如果准备切换用户或锁屏，请先点击下方按钮关闭虚拟屏，避免登录界面黑屏或显示异常。"];
+ d.font=[NSFont systemFontOfSize:13];d.textColor=[NSColor secondaryLabelColor];d.frame=NSMakeRect(24,68,w-48,46);[cv addSubview:d];
+ NSButton *closeBtn=[NSButton buttonWithTitle:@"立即关闭虚拟屏（切用户前点此）" target:self action:@selector(confirmCloseVirtual)];
+ closeBtn.bezelStyle=NSBezelStyleRounded;closeBtn.keyEquivalent=@"\r";closeBtn.frame=NSMakeRect(w-254,18,230,32);[cv addSubview:closeBtn];
+ NSButton *keepBtn=[NSButton buttonWithTitle:@"继续保留虚拟屏" target:self action:@selector(closeReminder)];
+ keepBtn.bezelStyle=NSBezelStyleRounded;keepBtn.keyEquivalent=@"\x1b";keepBtn.frame=NSMakeRect(24,18,140,32);[cv addSubview:keepBtn];
+ self.reminder=p;[NSApp activateIgnoringOtherApps:YES];[p makeKeyAndOrderFront:nil];
+ [self logTiming:@"已弹出切用户提醒浮窗"];
+ }@catch(NSException *e){[self logTiming:[NSString stringWithFormat:@"提醒浮窗异常：%@",e.reason]];}
+}
 - (void)hotkeyRestore {[self logTiming:@"收到恢复快捷键"];[self restore];}
 - (void)restoreAndClose {
+ [self closeReminder];
+ self.suppressReminder=YES;
  if(self.disabled.count)[self restore];
+ self.suppressReminder=NO;
  if(self.disabled.count)return;
  if(self.display){self.display=nil;[self logTiming:@"已恢复物理屏并关闭虚拟屏"];}
  [self menu];
 }
 - (void)sessionWillLeave:(NSNotification *)n {
+ [self closeReminder];
  if(!self.disabled.count && !self.display)return;
  [self logTiming:[NSString stringWithFormat:@"收到会话切出通知(%@)，自动清理显示配置",n.name]];
+ self.suppressReminder=YES;
  if(self.disabled.count)[self restore];
+ self.suppressReminder=NO;
  if(!self.disabled.count && self.display){self.display=nil;[self logTiming:@"会话切出前已自动关闭虚拟屏"];}
  [self menu];
 }
@@ -166,20 +206,20 @@ static OSStatus restoreKey(EventHandlerCallRef next, EventRef event, void *conte
  NSArray *restored=[self.disabled copy];NSTimeInterval start=self.restoreStarted;
  self.lastTiming=[NSString stringWithFormat:@"恢复接口完成：%.0f ms · %lu 次",(NSProcessInfo.processInfo.systemUptime-start)*1000,(unsigned long)self.restoreAttempts];
  self.restoreStarted=0;
- [self observeRestored:restored start:start attempts:0];
  [self.recovery invalidate];self.recovery=nil;[self.heartbeat invalidate];self.heartbeat=nil;
  @try{[self.guardPipe.fileHandleForWriting writeData:[@"Q" dataUsingEncoding:NSUTF8StringEncoding]];[self.guardPipe.fileHandleForWriting closeFile];}@catch(NSException *e){}
  self.guard=nil;self.guardPipe=nil;[self.disabled removeAllObjects];[self menu];
+ [self observeRestored:restored start:start attempts:0];
 }
 - (void)observeRestored:(NSArray<NSNumber *> *)ids start:(NSTimeInterval)start attempts:(NSUInteger)attempts {
  BOOL online=YES;for(NSNumber *n in ids){CGDirectDisplayID did=n.unsignedIntValue;if(!CGDisplayIsOnline(did)||(!CGDisplayIsActive(did)&&CGDisplayMirrorsDisplay(did)==kCGNullDirectDisplay))online=NO;}
- if(online){double ms=(NSProcessInfo.processInfo.systemUptime-start)*1000;self.lastTiming=[NSString stringWithFormat:@"物理屏系统上线：%.0f ms",ms];[self logTiming:self.lastTiming];[self menu];return;}
- if(attempts>=100){[self logTiming:@"10 秒内未检测到所有物理屏上线"];self.lastTiming=@"恢复接口成功，上线检测超时";[self menu];return;}
+ if(online){double ms=(NSProcessInfo.processInfo.systemUptime-start)*1000;self.lastTiming=[NSString stringWithFormat:@"物理屏系统上线：%.0f ms",ms];[self logTiming:self.lastTiming];[self menu];dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{[self showReminderForDisplays:ids];});return;}
+ if(attempts>=100){[self logTiming:@"10 秒内未检测到所有物理屏上线"];self.lastTiming=@"恢复接口成功，上线检测超时";[self menu];[self showReminderForDisplays:ids];return;}
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC),dispatch_get_main_queue(),^{[self observeRestored:ids start:start attempts:attempts+1];});
 }
-- (void)welcome {[self alert:@"欢迎使用 VirtualScreenBar\n\n1. 开启虚拟屏。\n2. 系统设置 → 显示器，将 VirtualScreenBar 设为主显示器。\n3. 从 RustDesk / Jump Desktop 连接，确认能操作虚拟桌面。\n4. 人在电脑前，先做 15 秒关闭测试，并试按 ⌃⌥⌘R 恢复。\n5. 测试通过后，再进入持续远程模式。\n\n关＝虚拟屏关闭；开＝虚拟屏开启；远程＝物理屏已关闭。切换用户或退出前会自动尝试恢复物理屏并关闭虚拟屏。\n\n这是预览版，使用 macOS 私有显示接口；其他机型尚未验证。若不能恢复，重新插接显示器或重新登录。手动按电源键关闭的显示器需要手动开启。"];}
-- (void)about {[self alert:@"VirtualScreenBar 0.2.2 · 预览版\n虚拟桌面与远程显示控制\n\n本地处理，不上传屏幕内容；恢复诊断保存在 ~/Library/Logs/VirtualScreenBar/restore.log。\n本包为本地临时签名，未经过 Apple 公证。已验证环境：M1 Max、macOS 27.3.1、PF 272W240。其他环境需先测试。"];} 
+- (void)welcome {[self alert:@"欢迎使用 VirtualScreenBar\n\n1. 开启虚拟屏。\n2. 系统设置 → 显示器，将 VirtualScreenBar 设为主显示器。\n3. 从 RustDesk / Jump Desktop 连接，确认能操作虚拟桌面。\n4. 人在电脑前，先做 15 秒关闭测试，并试按 ⌃⌥⌘R 恢复。\n5. 测试通过后，再进入持续远程模式。\n\n关＝虚拟屏关闭；开＝虚拟屏开启；远程＝物理屏已关闭。恢复物理屏后会弹出切用户提醒，可一键关闭虚拟屏；切换用户或退出前也会自动尝试清理。\n\n这是预览版，使用 macOS 私有显示接口；其他机型尚未验证。若不能恢复，重新插接显示器或重新登录。手动按电源键关闭的显示器需要手动开启。"];}
+- (void)about {[self alert:@"VirtualScreenBar 0.2.3 · 预览版\n虚拟桌面与远程显示控制\n\n本地处理，不上传屏幕内容；恢复诊断保存在 ~/Library/Logs/VirtualScreenBar/restore.log。\n本包为本地临时签名，未经过 Apple 公证。已验证环境：M1 Max、macOS 27.3.1、PF 272W240。其他环境需先测试。"];} 
 - (void)help {[self alert:@"开启虚拟屏，并在系统设置中设为主显示器。关闭物理屏测试会自动开启防休眠，15 秒后恢复。\n\n人在电脑前可按 Control＋Option＋Command＋R，或在菜单点恢复物理屏。若用显示器电源键关屏，仍需手动开机。\n\n持续模式无自动恢复倒计时；独立恢复进程在主进程退出或心跳中断约 6 秒后尝试恢复；物理屏恢复成功前不会关闭虚拟屏或退出。接口异常或进程崩溃时仍可能需要重新插接显示器或重新登录。"];}
-- (void)quit {[self restore];if(self.disabled.count){[self alert:@"物理屏尚未恢复，暂不退出，请重试恢复或重新连接显示器"];return;}self.display=nil;if(self.assertion)IOPMAssertionRelease(self.assertion);[NSApp terminate:nil];}
+- (void)quit {[self closeReminder];self.suppressReminder=YES;[self restore];self.suppressReminder=NO;if(self.disabled.count){[self alert:@"物理屏尚未恢复，暂不退出，请重试恢复或重新连接显示器"];return;}self.display=nil;if(self.assertion)IOPMAssertionRelease(self.assertion);[NSApp terminate:nil];}
 @end
 int main(int argc,const char **argv){@autoreleasepool{if(argc>1 && strcmp(argv[1],"--watchdog")==0){NSMutableArray *ids=[NSMutableArray new];for(int i=2;i<argc;i++)[ids addObject:@(argv[i])];return watchdog(ids);}NSApplication *a=[NSApplication sharedApplication];[a setActivationPolicy:NSApplicationActivationPolicyAccessory];App *d=[App new];a.delegate=d;[a run];}return 0;}
